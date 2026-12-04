@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MAP BAN Overlay</title>
+  <!-- 別ブラウザ（Chrome等）からOBSへリアルタイム同期するための通信ライブラリ -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <style>
     /* =========================================
        全体設定：背景を完全透過にする
@@ -43,7 +45,9 @@
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
     }
 
-    body.overlay-only .control-panel {
+    /* ?obs アクセス時、またはプレビュー非表示時はコントロールパネルを隠す */
+    body.obs-mode .control-panel,
+    body.preview-hidden .control-panel {
       display: none !important;
     }
 
@@ -58,15 +62,38 @@
       gap: 10px;
     }
 
+    .title-area {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
     .panel-header h1 {
       font-size: 18px;
       font-weight: 700;
       letter-spacing: 0.04em;
     }
 
+    .sync-badge {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.2);
+      color: #cbd5e1;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+    }
+
+    .sync-badge.connected {
+      background: rgba(16, 185, 129, 0.2);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.45);
+    }
+
     .header-actions {
       display: flex;
       gap: 10px;
+      flex-wrap: wrap;
     }
 
     .panel-grid {
@@ -229,30 +256,24 @@
       gap: 4px;
     }
 
-    /* UI隠し時の復帰ボタン */
+    /* プレビュー非表示時の復帰ボタン（?obs時は一切表示しない） */
     .restore-ui-btn {
       display: none;
       position: fixed;
       top: 10px;
       left: 10px;
       z-index: 999;
-      background: rgba(15, 23, 42, 0.75);
+      background: rgba(15, 23, 42, 0.85);
       color: #fff;
       border: 1px solid rgba(255, 255, 255, 0.3);
       border-radius: 6px;
       padding: 6px 12px;
       font-size: 12px;
       cursor: pointer;
-      opacity: 0;
-      transition: opacity 0.2s;
     }
 
-    body.overlay-only .restore-ui-btn {
+    body.preview-hidden:not(.obs-mode) .restore-ui-btn {
       display: block;
-    }
-
-    body.overlay-only:hover .restore-ui-btn {
-      opacity: 1;
     }
 
     /* =========================================
@@ -300,16 +321,17 @@
     .map-bg {
       position: absolute;
       inset: 0;
+      z-index: 1;
       width: 100%;
       height: 100%;
       object-fit: cover;
       object-position: center;
-      transition: filter 0.3s ease, transform 0.3s ease;
+      transition: filter 0.25s ease;
     }
 
-    /* BANされた時の暗転処理 */
+    /* BANされた時の背景暗転（BAN画像自体が暗い場合は数値を1に近づけてください） */
     .map-slot.is-banned .map-bg {
-      filter: brightness(0.32) grayscale(0.35);
+      filter: brightness(0.45);
     }
 
     /* マップ名テキスト */
@@ -322,37 +344,38 @@
       letter-spacing: 0.08em;
       text-transform: uppercase;
       text-shadow: 0 2px 8px rgba(0, 0, 0, 0.85);
-      transition: opacity 0.3s ease;
+      transition: opacity 0.25s ease;
     }
 
     .map-slot.is-banned .map-label {
-      opacity: 0.45;
+      opacity: 0.5;
     }
 
     body.hide-map-names .map-label {
       display: none;
     }
 
-    /* BANマーク画像（マップの上に重ねる） */
+    /* BANマーク画像（1マップ全体に重ねる） */
     .ban-icon {
       position: absolute;
+      inset: 0;
       z-index: 3;
-      width: 76px;  /* BANマークの大きさ（必要に応じて調整可） */
-      height: 76px;
-      object-fit: contain;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
       pointer-events: none;
-      filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.75));
-      animation: banPopIn 0.25s cubic-bezier(0.18, 0.89, 0.32, 1.28);
+      animation: banFadeIn 0.2s ease-out;
     }
 
-    @keyframes banPopIn {
+    @keyframes banFadeIn {
       0% {
-        transform: scale(1.4);
         opacity: 0;
+        transform: scale(1.04);
       }
       100% {
-        transform: scale(1);
         opacity: 1;
+        transform: scale(1);
       }
     }
 
@@ -379,13 +402,16 @@
 </head>
 <body>
 
-  <!-- 操作コントロールパネル（OBS表示モード時は自動で非表示になります） -->
+  <!-- 操作コントロールパネル（?obs アクセス時は完全に非表示になります） -->
   <div id="control-panel" class="control-panel">
     <div class="panel-header">
-      <h1>MAP BAN コントロールパネル</h1>
+      <div class="title-area">
+        <h1>MAP BAN コントロールパネル</h1>
+        <span id="sync-status" class="sync-badge">OBSリアルタイム同期: 待機中</span>
+      </div>
       <div class="header-actions">
-        <button id="btn-copy-obs-url" class="btn btn-primary">OBS用URLをコピー（操作UI非表示）</button>
-        <button id="btn-toggle-overlay" class="btn btn-secondary">プレビュー確認（UIを一時的に隠す）</button>
+        <button id="btn-copy-obs-url" class="btn btn-primary">OBS用URLをコピー（?obs）</button>
+        <button id="btn-toggle-overlay" class="btn btn-secondary">UIを一時的に隠す</button>
       </div>
     </div>
 
@@ -398,7 +424,7 @@
           <button id="btn-add-map" class="btn btn-accent">＋ 追加</button>
           <button id="btn-reset-all" class="btn btn-danger">全クリア</button>
         </div>
-        <p class="hint">※追加した順に下部のバーへ横並びで表示されます。</p>
+        <p class="hint">※操作内容はOBSの「?obs」画面へリアルタイムで反映されます。</p>
       </section>
 
       <!-- 2. BANマークを何個目に表示するか一括指定 -->
@@ -409,7 +435,7 @@
           <select id="ban-type-selector"></select>
         </div>
         <div id="slot-checkboxes" class="slot-checkboxes"></div>
-        <p class="hint">※チェックを入れた順番のマップに、選択中のBANマークが適用されます。</p>
+        <p class="hint">※チェックを入れた順番のマップ全体に、選択中のBANマークが重なります。</p>
       </section>
 
       <!-- 3. 表示オプション -->
@@ -433,8 +459,8 @@
     </section>
   </div>
 
-  <!-- UIを隠している時に画面左上にうっすら出る復帰ボタン -->
-  <button id="btn-restore-ui" class="restore-ui-btn" title="操作パネルを再表示">⚙ 操作パネルを開く</button>
+  <!-- UIを一時的に隠している時の復帰ボタン -->
+  <button id="btn-restore-ui" class="restore-ui-btn">⚙ 操作パネルを開く</button>
 
   <!-- 実際の配信オーバーレイ表示エリア（ここ以外は完全透過） -->
   <div id="overlay-wrapper" class="overlay-wrapper">
@@ -466,10 +492,9 @@
       { id: "abyss",    name: "ABYSS",    image: "images/abyss.png" },
       { id: "corrode",  name: "CORRODE",  image: "images/corrode.png" },
       { id: "summit",   name: "SUMMIT",   image: "images/summit.png" }
-      // さらにマップを追加したい場合は同じ形式で1行追加してください
     ];
 
-    // 2. 使用する複数のBANマーク一覧（imagesフォルダ内のファイル名を指定）
+    // 2. 使用する複数のBANマーク一覧（1マップ全体に重ねる透過PNG等を指定）
     const BAN_MARKS = [
       { id: "ban1", name: "BANマーク1（標準）", image: "images/ban1.png" },
       { id: "ban2", name: "BANマーク2（チームA）", image: "images/ban2.png" },
@@ -488,17 +513,25 @@
         { mapId: "abyss",  banId: "ban1" }
       ],
       showMapName: true,
-      showFooter: true
+      showFooter: true,
+      updatedAt: 0
     };
 
     /**
      * ============================================================
-     * システム本体（ここから下は変更不要です）
+     * システム本体・リアルタイム同期エンジン
      * ============================================================
      */
 
-    const STORAGE_KEY = "map_ban_overlay_state_v2";
+    const STORAGE_KEY = "map_ban_overlay_state_v3";
+    const CHANNEL_NAME = "map_ban_overlay_channel_v3";
+    const params = new URLSearchParams(window.location.search);
+    const isObsMode = params.has("obs") || params.get("overlay") === "1";
+
     let state = loadInitialState();
+    let broadcastChannel = null;
+    let peer = null;
+    let obsConnections = [];
 
     const mapSelector = document.getElementById("map-selector");
     const banTypeSelector = document.getElementById("ban-type-selector");
@@ -507,11 +540,11 @@
     const mapBar = document.getElementById("map-bar");
     const optShowMapName = document.getElementById("opt-show-map-name");
     const optShowFooter = document.getElementById("opt-show-footer");
+    const syncStatusEl = document.getElementById("sync-status");
 
     function init() {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get("overlay") === "1") {
-        document.body.classList.add("overlay-only");
+      if (isObsMode) {
+        document.body.classList.add("obs-mode");
       }
 
       MAP_POOL.forEach((m) => {
@@ -531,21 +564,17 @@
       optShowMapName.checked = state.showMapName;
       optShowFooter.checked = state.showFooter;
 
-      bindEvents();
+      setupLocalSync();
+      setupRemotePeerSync();
+
+      if (!isObsMode) {
+        bindEvents();
+      }
+
       renderAll();
     }
 
     function loadInitialState() {
-      const params = new URLSearchParams(window.location.search);
-      const dataParam = params.get("data");
-      if (dataParam) {
-        try {
-          return JSON.parse(decodeURIComponent(atob(dataParam)));
-        } catch (e) {
-          console.warn("URLデータの読み込みに失敗しました", e);
-        }
-      }
-
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         try {
@@ -554,25 +583,164 @@
           console.warn("保存データの読み込みに失敗しました", e);
         }
       }
-
       return JSON.parse(JSON.stringify(DEFAULT_STATE));
     }
 
-    function saveState() {
+    // 状態を保存し、すべての同期経路（OBSドック・別ブラウザ）へ即時配信
+    function saveAndBroadcastState() {
+      state.updatedAt = Date.now();
+      const serialized = JSON.stringify(state);
+      localStorage.setItem(STORAGE_KEY, serialized);
+
+      // 1. 同一ブラウザ / OBSカスタムブラウザドック向け即時通信
+      if (broadcastChannel) {
+        broadcastChannel.postMessage(state);
+      }
+
+      // 2. 別ブラウザ（Chrome等）→ OBS 向けWebRTCリアルタイム通信
+      obsConnections.forEach((conn) => {
+        if (conn && conn.open) {
+          conn.send({ type: "STATE_UPDATE", payload: state });
+        }
+      });
+    }
+
+    function applyIncomingState(newState) {
+      if (!newState || typeof newState !== "object") return;
+      if (newState.updatedAt && state.updatedAt && newState.updatedAt < state.updatedAt) {
+        return;
+      }
+      state = newState;
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      if (!isObsMode) {
+        optShowMapName.checked = state.showMapName;
+        optShowFooter.checked = state.showFooter;
+      }
+      renderAll();
+    }
+
+    // 同一ブラウザ・OBSカスタムブラウザドック間リアルタイム同期
+    function setupLocalSync() {
+      if ("BroadcastChannel" in window) {
+        broadcastChannel = new BroadcastChannel(CHANNEL_NAME);
+        broadcastChannel.onmessage = (event) => {
+          applyIncomingState(event.data);
+        };
+      }
+
+      window.addEventListener("storage", (e) => {
+        if (e.key === STORAGE_KEY && e.newValue) {
+          try {
+            applyIncomingState(JSON.parse(e.newValue));
+          } catch (_) {}
+        }
+      });
+
+      // OBS環境での取りこぼし防止用バックアップ監視
+      if (isObsMode) {
+        setInterval(() => {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return;
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed.updatedAt && parsed.updatedAt > (state.updatedAt || 0)) {
+              applyIncomingState(parsed);
+            }
+          } catch (_) {}
+        }, 300);
+      }
+    }
+
+    // 公開URL固有のIDを自動生成（設定不要でChrome ⇄ OBS間を接続）
+    function getHostPeerId() {
+      const rawKey = window.location.origin + window.location.pathname;
+      let hash = 0;
+      for (let i = 0; i < rawKey.length; i++) {
+        hash = ((hash << 5) - hash) + rawKey.charCodeAt(i);
+        hash |= 0;
+      }
+      return "mapban-live-host-" + Math.abs(hash).toString(36);
+    }
+
+    // 別ブラウザ（Chrome等）とOBS（?obs）間のWebRTCリアルタイム同期
+    function setupRemotePeerSync() {
+      if (typeof Peer === "undefined") return;
+      const hostId = getHostPeerId();
+
+      if (!isObsMode) {
+        // コントロールパネル側：ホストとして待機し、OBSからの接続を受け付ける
+        peer = new Peer(hostId);
+        peer.on("open", () => {
+          updateSyncBadge();
+        });
+        peer.on("connection", (conn) => {
+          obsConnections.push(conn);
+          conn.on("open", () => {
+            updateSyncBadge();
+            conn.send({ type: "STATE_UPDATE", payload: state });
+          });
+          conn.on("close", () => {
+            obsConnections = obsConnections.filter((c) => c !== conn);
+            updateSyncBadge();
+          });
+        });
+      } else {
+        // OBS（?obs）側：ホストへ自動接続してリアルタイム受信
+        peer = new Peer();
+        const connectToHost = () => {
+          if (!peer || peer.destroyed) return;
+          const conn = peer.connect(hostId, { reliable: true });
+          conn.on("data", (msg) => {
+            if (msg && msg.type === "STATE_UPDATE") {
+              applyIncomingState(msg.payload);
+            }
+          });
+          conn.on("close", () => {
+            setTimeout(connectToHost, 2000);
+          });
+          conn.on("error", () => {
+            setTimeout(connectToHost, 2000);
+          });
+        };
+
+        peer.on("open", () => {
+          connectToHost();
+          // ホストが後から開かれた場合にも自動接続する再試行ループ
+          setInterval(() => {
+            const hasOpen = Object.values(peer.connections || {}).some((list) =>
+              list.some((c) => c.open)
+            );
+            if (!hasOpen) {
+              connectToHost();
+            }
+          }, 3000);
+        });
+      }
+    }
+
+    function updateSyncBadge() {
+      if (!syncStatusEl) return;
+      const activeCount = obsConnections.filter((c) => c && c.open).length;
+      if (activeCount > 0) {
+        syncStatusEl.textContent = `OBSリアルタイム同期: 接続中 (${activeCount})`;
+        syncStatusEl.classList.add("connected");
+      } else {
+        syncStatusEl.textContent = "OBSリアルタイム同期: 待機中";
+        syncStatusEl.classList.remove("connected");
+      }
     }
 
     function bindEvents() {
       document.getElementById("btn-add-map").addEventListener("click", () => {
         const selectedMapId = mapSelector.value;
         state.slots.push({ mapId: selectedMapId, banId: "" });
-        saveState();
+        saveAndBroadcastState();
         renderAll();
       });
 
       document.getElementById("btn-reset-all").addEventListener("click", () => {
         state.slots = [];
-        saveState();
+        saveAndBroadcastState();
         renderAll();
       });
 
@@ -582,43 +750,34 @@
 
       optShowMapName.addEventListener("change", (e) => {
         state.showMapName = e.target.checked;
-        saveState();
+        saveAndBroadcastState();
         applyBodyClasses();
       });
 
       optShowFooter.addEventListener("change", (e) => {
         state.showFooter = e.target.checked;
-        saveState();
+        saveAndBroadcastState();
         applyBodyClasses();
       });
 
       document.getElementById("btn-toggle-overlay").addEventListener("click", () => {
-        document.body.classList.add("overlay-only");
+        document.body.classList.add("preview-hidden");
       });
 
       document.getElementById("btn-restore-ui").addEventListener("click", () => {
-        document.body.classList.remove("overlay-only");
+        document.body.classList.remove("preview-hidden");
       });
 
+      // 短い ?obs URLをコピー
       document.getElementById("btn-copy-obs-url").addEventListener("click", () => {
-        const encoded = btoa(encodeURIComponent(JSON.stringify(state)));
         const baseUrl = window.location.origin + window.location.pathname;
-        const obsUrl = `${baseUrl}?overlay=1&data=${encoded}`;
+        const obsUrl = `${baseUrl}?obs`;
 
         navigator.clipboard.writeText(obsUrl).then(() => {
-          alert("OBS用URLをクリップボードにコピーしました！\nOBSの「ブラウザ」ソースのURLに貼り付けてください。");
+          alert(`OBS用URLをコピーしました！\n${obsUrl}\n\nOBSの「ブラウザ」ソースに貼り付けてください。`);
         }).catch(() => {
           prompt("以下のURLをコピーしてOBSのブラウザソースに貼り付けてください：", obsUrl);
         });
-      });
-
-      window.addEventListener("storage", (e) => {
-        if (e.key === STORAGE_KEY && e.newValue) {
-          state = JSON.parse(e.newValue);
-          optShowMapName.checked = state.showMapName;
-          optShowFooter.checked = state.showFooter;
-          renderAll();
-        }
       });
     }
 
@@ -629,8 +788,10 @@
 
     function renderAll() {
       applyBodyClasses();
-      renderSlotCheckboxes();
-      renderSlotEditor();
+      if (!isObsMode) {
+        renderSlotCheckboxes();
+        renderSlotEditor();
+      }
       renderOverlayBar();
     }
 
@@ -658,7 +819,7 @@
           } else if (state.slots[index].banId === currentBanId) {
             state.slots[index].banId = "";
           }
-          saveState();
+          saveAndBroadcastState();
           renderAll();
         });
 
@@ -699,7 +860,7 @@
 
         statusSelect.addEventListener("change", (e) => {
           state.slots[index].banId = e.target.value;
-          saveState();
+          saveAndBroadcastState();
           renderAll();
         });
 
@@ -712,7 +873,7 @@
         btnLeft.disabled = index === 0;
         btnLeft.addEventListener("click", () => {
           [state.slots[index - 1], state.slots[index]] = [state.slots[index], state.slots[index - 1]];
-          saveState();
+          saveAndBroadcastState();
           renderAll();
         });
 
@@ -722,7 +883,7 @@
         btnRight.disabled = index === state.slots.length - 1;
         btnRight.addEventListener("click", () => {
           [state.slots[index + 1], state.slots[index]] = [state.slots[index], state.slots[index + 1]];
-          saveState();
+          saveAndBroadcastState();
           renderAll();
         });
 
@@ -731,7 +892,7 @@
         btnDel.textContent = "削除";
         btnDel.addEventListener("click", () => {
           state.slots.splice(index, 1);
-          saveState();
+          saveAndBroadcastState();
           renderAll();
         });
 
